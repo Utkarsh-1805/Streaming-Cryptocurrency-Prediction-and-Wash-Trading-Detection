@@ -2,15 +2,13 @@
 
 A Dockerized real-time streaming project that extends a fraud-detection architecture into a cryptocurrency market anomaly and wash-trading-pattern detection system.
 
-The project uses historical BTCUSDT market data for model training and is being extended to use live cryptocurrency API streams for real-time prediction.
-
 ## Project Goal
 
 The goal is to detect suspicious wash-trading-like behavior in cryptocurrency markets using streaming data, feature engineering, anomaly detection, and live dashboard visualization.
 
 Public crypto APIs do not expose buyer/seller account identity, so this system does not claim legally confirmed wash trading. It predicts suspicious market behavior using public indicators such as abnormal volume, trade count, price movement, and buy/sell imbalance.
 
-## Current Architecture
+## Architecture
 
 ```text
 Historical BTCUSDT Dataset
@@ -18,16 +16,63 @@ Historical BTCUSDT Dataset
         -> Isolation Forest Training
         -> wash_trading_model.pkl
 
-Live Crypto API Data
-        -> Kafka Producer
-        -> Kafka
-        -> Spark Structured Streaming
+Live Binance Trade Stream
+        -> crypto_trade_producer.py
+        -> Kafka topic: crypto_trades
+        -> wash_trade_detector.py
         -> Isolation Forest + Wash Score Rules
         -> TimescaleDB
         -> Grafana Dashboard
 ```
 
 The original banking fraud detection pipeline is still available as a working reference/demo inside the project.
+
+## Why This Dataset
+
+The project uses BTCUSDT 1-minute Binance-style historical data because it closely matches the real-time streaming format used in the live system.
+
+It includes:
+
+```text
+open
+high
+low
+close
+volume
+quote_volume
+num_trades
+taker_buy_base_vol
+taker_sell_base_vol
+timestamp_utc
+```
+
+This makes the offline training features and live streaming features consistent.
+
+The dataset is not committed to GitHub because it is large. Place it locally under:
+
+```text
+dataset/
+```
+
+## Why Isolation Forest
+
+The crypto pipeline uses:
+
+```text
+Isolation Forest + rule-based wash score
+```
+
+Isolation Forest was chosen because:
+
+```text
+It works without labels
+Confirmed wash-trading labels are not publicly available
+It is CPU-friendly
+It is fast enough for tabular anomaly detection
+It is easier to explain than deep learning models
+```
+
+The rule-based wash score explains why a market window looks suspicious, while Isolation Forest provides anomaly detection on the engineered feature set.
 
 ## Implemented Phases
 
@@ -71,18 +116,6 @@ Implemented in:
 model_build/train_wash_model.py
 ```
 
-The model used is:
-
-```text
-Isolation Forest
-```
-
-Reason:
-
-```text
-Confirmed wash-trading labels are not publicly available, so unsupervised anomaly detection is more suitable than supervised classification.
-```
-
 Run training:
 
 ```powershell
@@ -100,47 +133,59 @@ model_build/wash_model_training_summary.json
 
 These generated artifacts are intentionally ignored by Git.
 
-## Dataset
+### Phase 3: Live API Streaming
 
-The training dataset is BTCUSDT 1-minute Binance-style historical data.
-
-It includes:
+Implemented in:
 
 ```text
-open
-high
-low
-close
-volume
-quote_volume
-num_trades
-taker_buy_base_vol
-taker_sell_base_vol
-timestamp_utc
+data_producer/crypto_trade_producer.py
 ```
 
-The dataset is not committed to GitHub because it is large. Place it locally under:
+The producer connects to Binance public WebSocket trade streams for:
 
 ```text
-dataset/
+BTCUSDT
+ETHUSDT
+SOLUSDT
+DOGEUSDT
 ```
 
-## Existing Fraud Detection Demo
-
-The original reference flow is still available:
+and writes normalized trade events to Kafka topic:
 
 ```text
-normal_transaction_producer.py / hacker_transaction_producer.py
-        -> Kafka topic raw_transactions
-        -> Spark fraud_detector.py
-        -> TimescaleDB transactions table
-        -> Grafana dashboard
+crypto_trades
 ```
 
-Start the Docker stack:
+### Phase 4: Real-Time Prediction Pipeline
 
-```powershell
-docker compose up --build -d
+Implemented in:
+
+```text
+data_processor/wash_trade_detector.py
+```
+
+The detector:
+
+```text
+Reads crypto_trades from Kafka
+Aggregates by 1-minute windows
+Calculates engineered features
+Loads Isolation Forest + thresholds
+Calculates wash score
+Writes results to TimescaleDB tables:
+  crypto_trade_windows
+  wash_trade_alerts
+```
+
+For runtime reliability, the crypto detector runs in self-contained Spark local mode inside its container so it does not compete with the original fraud streaming job for shared cluster workers.
+
+## Dashboards
+
+Grafana provides:
+
+```text
+Fraud Detection Dashboard
+Wash Trading Detection Dashboard
 ```
 
 Open Grafana:
@@ -155,9 +200,15 @@ Default login:
 admin / admin
 ```
 
-## Useful Commands
+## Running The Project
 
-Check containers:
+Start the full stack:
+
+```powershell
+docker compose up --build -d
+```
+
+Check container status:
 
 ```powershell
 docker compose ps
@@ -169,20 +220,36 @@ Stop containers:
 docker compose down
 ```
 
-Check existing fraud table:
+## Verification Commands
+
+Check crypto producer logs:
 
 ```powershell
-docker compose exec timescaledb psql -U user -d fraud_detection -c "SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE is_fraud) AS frauds FROM transactions;"
+docker compose logs --tail=50 crypto-producer
 ```
 
-## Next Phases
+Check wash detector logs:
 
-Planned work:
+```powershell
+docker compose logs --tail=100 wash-detector
+```
 
-```text
-Phase 3: Live Binance API streaming producer
-Phase 4: Spark real-time wash-trading prediction pipeline
-Phase 5: Grafana dashboard and final presentation polish
+Check crypto alert counts:
+
+```powershell
+docker compose exec -T timescaledb psql -U user -d fraud_detection -c "SELECT COUNT(*) AS alert_rows, COUNT(*) FILTER (WHERE wash_trade) AS suspicious_rows FROM wash_trade_alerts;"
+```
+
+Inspect recent crypto predictions:
+
+```powershell
+docker compose exec -T timescaledb psql -U user -d fraud_detection -c "SELECT symbol, wash_score, wash_trade, reason, created_at FROM wash_trade_alerts ORDER BY created_at DESC LIMIT 10;"
+```
+
+Check the original fraud table:
+
+```powershell
+docker compose exec -T timescaledb psql -U user -d fraud_detection -c "SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE is_fraud) AS frauds FROM transactions;"
 ```
 
 ## Attribution
